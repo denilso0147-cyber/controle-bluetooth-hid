@@ -1,0 +1,4 @@
+# Mantém a MainActivity acessível para o Android
+-keep public class com.denilson.controlehid.MainActivity {
+    *;
+}
