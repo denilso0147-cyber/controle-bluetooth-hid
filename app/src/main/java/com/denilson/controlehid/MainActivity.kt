@@ -174,22 +174,40 @@ class MainActivity : AppCompatActivity() {
                 sendText(input.text.toString())
             }
             .setNeutralButton("Enviar + Enter") { _, _ ->
-                sendText(input.text.toString())
-                sendKey(0x28)
+                sendText(input.text.toString(), sendEnter = true)
             }
             .setNegativeButton("Fechar", null)
             .show()
     }
 
-    private fun sendText(text: String) {
-        if (text.isEmpty()) return
-        for (ch in text) {
-            val (modifier, keyCode) = charToHid(ch)
-            if (keyCode != 0) {
-                sendKey(keyCode, modifier)
-                Thread.sleep(25)
-            }
+    @SuppressLint("MissingPermission")
+    private fun sendText(text: String, sendEnter: Boolean = false) {
+        if (text.isEmpty() && !sendEnter) return
+        val host = connectedHost ?: run {
+            Toast.makeText(this, "Conecte a um dispositivo em CONECTAR BT", Toast.LENGTH_SHORT).show()
+            return
         }
+
+        Thread {
+            for (ch in text) {
+                val (modifier, keyCode) = charToHid(ch)
+                if (keyCode != 0) {
+                    val press = byteArrayOf(modifier.toByte(), 0x00, keyCode.toByte())
+                    val release = byteArrayOf(0x00, 0x00, 0x00)
+                    hidDevice?.sendReport(host, 1, press)
+                    Thread.sleep(40)
+                    hidDevice?.sendReport(host, 1, release)
+                    Thread.sleep(60)
+                }
+            }
+            if (sendEnter) {
+                val pressEnter = byteArrayOf(0x00, 0x00, 0x28)
+                val releaseEnter = byteArrayOf(0x00, 0x00, 0x00)
+                hidDevice?.sendReport(host, 1, pressEnter)
+                Thread.sleep(40)
+                hidDevice?.sendReport(host, 1, releaseEnter)
+            }
+        }.start()
     }
 
     private fun charToHid(ch: Char): Pair<Int, Int> {
