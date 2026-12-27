@@ -1,4 +1,4 @@
-name: Build Android APK
+name: Build Android Release
 
 on:
   push:
@@ -24,11 +24,28 @@ jobs:
         with:
           gradle-version: '8.5'
 
-      - name: Compilar APK de Debug
-        run: gradle assembleDebug
+      - name: Decodificar chave de assinatura (Keystore)
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          echo "$KEYSTORE_BASE64" | base64 --decode > "${{ github.workspace }}/release.jks"
 
-      - name: Enviar APK como artefato para download
+      - name: Compilar APK e AAB de Release assinados
+        run: |
+          gradle assembleRelease bundleRelease \
+            -Pandroid.injected.signing.store.file="${{ github.workspace }}/release.jks" \
+            -Pandroid.injected.signing.store.password="${{ secrets.KEYSTORE_PASSWORD }}" \
+            -Pandroid.injected.signing.key.alias="${{ secrets.KEY_ALIAS }}" \
+            -Pandroid.injected.signing.key.password="${{ secrets.KEY_PASSWORD }}"
+
+      - name: Remover chave temporária do runner
+        if: always()
+        run: rm -f "${{ github.workspace }}/release.jks"
+
+      - name: Enviar APK e AAB como artefatos
         uses: actions/upload-artifact@v4
         with:
-          name: controle-bluetooth-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: controle-bluetooth-release
+          path: |
+            app/build/outputs/apk/release/app-release.apk
+            app/build/outputs/bundle/release/app-release.aab
