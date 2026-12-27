@@ -59,8 +59,19 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setupUi()
-        checkPermissionsAndStart()
+        try {
+            setupUi()
+            checkPermissionsAndStart()
+        } catch (e: Throwable) {
+            val tv = TextView(this).apply {
+                text = "ERRO AO ABRIR:\n${e.javaClass.simpleName}: ${e.message}"
+                setTextColor(Color.WHITE)
+                setBackgroundColor(Color.BLACK)
+                setPadding(40, 120, 40, 40)
+                textSize = 15f
+            }
+            setContentView(tv)
+        }
     }
 
     private fun setupUi() {
