@@ -11,6 +11,7 @@ import android.os.Build
 import android.os.Bundle
 import android.view.Gravity
 import android.widget.Button
+import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
@@ -28,7 +29,7 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var statusText: TextView
 
-    // Descritor HID combinado: ID 1 = Teclado (D-pad/Enter/Esc), ID 2 = Mídia (Power/Volume/Home/Play)
+    // Descritor HID combinado: ID 1 = Teclado, ID 2 = Mídia (Power/Volume/Home/Play)
     private val hidDescriptor = byteArrayOf(
         // Report ID 1: Keyboard
         0x05, 0x01, 0x09, 0x06, 0xA1.toByte(), 0x01, 0x85.toByte(), 0x01,
@@ -91,14 +92,14 @@ class MainActivity : AppCompatActivity() {
         root.addView(createRow(
             createBtn("CONECTAR BT", "#1E88E5") { showPairedDevicesDialog() },
             createBtn("DESCONECTAR", "#555555") { disconnectHost() },
-            createBtn("POWER", "#D32F2F") { sendConsumer(0x0030) } // Power
+            createBtn("POWER", "#D32F2F") { sendConsumer(0x0030) }
         ))
 
         // Linha Superior: Voltar | Home | Play/Pause
         root.addView(createRow(
-            createBtn("VOLTAR") { sendKey(0x29) },       // Escape
-            createBtn("HOME") { sendConsumer(0x0223) },  // AC Home
-            createBtn("PLAY") { sendConsumer(0x00CD) }   // Play/Pause
+            createBtn("VOLTAR") { sendKey(0x29) },
+            createBtn("HOME") { sendConsumer(0x0223) },
+            createBtn("PLAY") { sendConsumer(0x00CD) }
         ))
 
         // D-Pad: Cima
@@ -106,7 +107,7 @@ class MainActivity : AppCompatActivity() {
         // D-Pad: Esquerda | OK | Direita
         root.addView(createRow(
             createBtn("◄") { sendKey(0x50) },
-            createBtn("OK", "#3E3E3E") { sendKey(0x28) }, // Enter
+            createBtn("OK", "#3E3E3E") { sendKey(0x28) },
             createBtn("►") { sendKey(0x4F) }
         ))
         // D-Pad: Baixo
@@ -117,6 +118,13 @@ class MainActivity : AppCompatActivity() {
             createBtn("VOL -") { sendConsumer(0x00EA) },
             createBtn("MUDO") { sendConsumer(0x00E2) },
             createBtn("VOL +") { sendConsumer(0x00E9) }
+        ))
+
+        // Barra de Teclado: Apagar | Teclado | Enter
+        root.addView(createRow(
+            createBtn("⌫ APAGAR", "#424242") { sendKey(0x2A) },
+            createBtn("TECLADO", "#2E7D32") { showKeyboardDialog() },
+            createBtn("ENTER", "#424242") { sendKey(0x28) }
         ))
 
         setContentView(root)
@@ -142,6 +150,67 @@ class MainActivity : AppCompatActivity() {
             }
             layoutParams = params
             setOnClickListener { action() }
+        }
+    }
+
+    private fun showKeyboardDialog() {
+        if (connectedHost == null) {
+            Toast.makeText(this, "Conecte a um dispositivo em CONECTAR BT primeiro", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        val input = EditText(this).apply {
+            hint = "Digite o texto para enviar..."
+            setSingleLine(true)
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle("Teclado Bluetooth")
+            .setView(input)
+            .setPositiveButton("Enviar") { _, _ ->
+                sendText(input.text.toString())
+            }
+            .setNeutralButton("Enviar + Enter") { _, _ ->
+                sendText(input.text.toString())
+                sendKey(0x28)
+            }
+            .setNegativeButton("Fechar", null)
+            .show()
+    }
+
+    private fun sendText(text: String) {
+        if (text.isEmpty()) return
+        for (ch in text) {
+            val (modifier, keyCode) = charToHid(ch)
+            if (keyCode != 0) {
+                sendKey(keyCode, modifier)
+                Thread.sleep(25)
+            }
+        }
+    }
+
+    private fun charToHid(ch: Char): Pair<Int, Int> {
+        val shift = 0x02
+        return when (ch) {
+            in 'a'..'z' -> 0 to (0x04 + (ch - 'a'))
+            in 'A'..'Z' -> shift to (0x04 + (ch - 'A'))
+            in '1'..'9' -> 0 to (0x1E + (ch - '1'))
+            '0' -> 0 to 0x27
+            ' ' -> 0 to 0x2C
+            '\n' -> 0 to 0x28
+            '-' -> 0 to 0x2D
+            '_' -> shift to 0x2D
+            '=' -> 0 to 0x2E
+            '+' -> shift to 0x2E
+            '.' -> 0 to 0x37
+            ',' -> 0 to 0x36
+            '/' -> 0 to 0x38
+            '?' -> shift to 0x38
+            ':' -> shift to 0x33
+            ';' -> 0 to 0x33
+            '@' -> shift to 0x1F
+            '!' -> shift to 0x1E
+            else -> 0 to 0
         }
     }
 
@@ -256,12 +325,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     @SuppressLint("MissingPermission")
-    private fun sendKey(keyCode: Int) {
+    private fun sendKey(keyCode: Int, modifier: Int = 0) {
         val host = connectedHost ?: run {
             Toast.makeText(this, "Conecte a um dispositivo em CONECTAR BT", Toast.LENGTH_SHORT).show()
             return
         }
-        val press = byteArrayOf(0x00, 0x00, keyCode.toByte())
+        val press = byteArrayOf(modifier.toByte(), 0x00, keyCode.toByte())
         val release = byteArrayOf(0x00, 0x00, 0x00)
         hidDevice?.sendReport(host, 1, press)
         hidDevice?.sendReport(host, 1, release)
