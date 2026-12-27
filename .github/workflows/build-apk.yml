@@ -19,9 +19,6 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
-      - name: Configurar Android SDK
-        uses: android-actions/setup-android@v3
-
       - name: Configurar Gradle na nuvem
         uses: gradle/actions/setup-gradle@v4
         with:
@@ -35,4 +32,3 @@ jobs:
         with:
           name: controle-bluetooth-apk
           path: app/build/outputs/apk/debug/app-debug.apk
-
