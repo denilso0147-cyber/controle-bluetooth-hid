@@ -14,6 +14,7 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import java.util.concurrent.Executors
@@ -26,7 +27,7 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var statusText: TextView
 
-    // Descritor HID combinado: ID 1 = Teclado (D-pad/Enter/Esc), ID 2 = Mídia (Volume/Home/Play)
+    // Descritor HID combinado: ID 1 = Teclado (D-pad/Enter/Esc), ID 2 = Mídia (Power/Volume/Home/Play)
     private val hidDescriptor = byteArrayOf(
         // Report ID 1: Keyboard
         0x05, 0x01, 0x09, 0x06, 0xA1.toByte(), 0x01, 0x85.toByte(), 0x01,
@@ -37,7 +38,7 @@ class MainActivity : AppCompatActivity() {
         0x05, 0x07, 0x19, 0x00, 0x29, 0x65, 0x81.toByte(), 0x00,
         0xC0.toByte(),
 
-        // Report ID 2: Consumer Control (Mídia)
+        // Report ID 2: Consumer Control (Mídia e Power)
         0x05, 0x0C, 0x09, 0x01, 0xA1.toByte(), 0x01, 0x85.toByte(), 0x02,
         0x15, 0x00, 0x26, 0xFF.toByte(), 0x03, 0x19, 0x00, 0x2A, 0xFF.toByte(), 0x03,
         0x75, 0x10, 0x95.toByte(), 0x01, 0x81.toByte(), 0x00,
@@ -71,11 +72,18 @@ class MainActivity : AppCompatActivity() {
         statusText = TextView(this).apply {
             text = "Iniciando Bluetooth HID..."
             setTextColor(Color.WHITE)
-            textSize = 16f
+            textSize = 15f
             gravity = Gravity.CENTER
-            setPadding(0, 0, 0, 32)
+            setPadding(0, 0, 0, 24)
         }
         root.addView(statusText)
+
+        // Barra de Conexão Bluetooth e Power
+        root.addView(createRow(
+            createBtn("CONECTAR BT", "#1E88E5") { showPairedDevicesDialog() },
+            createBtn("DESCONECTAR", "#555555") { disconnectHost() },
+            createBtn("POWER", "#D32F2F") { sendConsumer(0x0030) } // Power
+        ))
 
         // Linha Superior: Voltar | Home | Play/Pause
         root.addView(createRow(
@@ -89,7 +97,7 @@ class MainActivity : AppCompatActivity() {
         // D-Pad: Esquerda | OK | Direita
         root.addView(createRow(
             createBtn("◄") { sendKey(0x50) },
-            createBtn("OK") { sendKey(0x28) },           // Enter
+            createBtn("OK", "#3E3E3E") { sendKey(0x28) }, // Enter
             createBtn("►") { sendKey(0x4F) }
         ))
         // D-Pad: Baixo
@@ -109,18 +117,19 @@ class MainActivity : AppCompatActivity() {
         return LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
-            setPadding(0, 16, 0, 16)
+            setPadding(0, 12, 0, 12)
             buttons.forEach { addView(it) }
         }
     }
 
-    private fun createBtn(label: String, action: () -> Unit): Button {
+    private fun createBtn(label: String, bgColor: String = "#2A2A2A", action: () -> Unit): Button {
         return Button(this).apply {
             text = label
             setTextColor(Color.WHITE)
-            setBackgroundColor(Color.parseColor("#2A2A2A"))
-            val params = LinearLayout.LayoutParams(220, 160).apply {
-                setMargins(12, 12, 12, 12)
+            setBackgroundColor(Color.parseColor(bgColor))
+            textSize = 13f
+            val params = LinearLayout.LayoutParams(240, 150).apply {
+                setMargins(10, 10, 10, 10)
             }
             layoutParams = params
             setOnClickListener { action() }
@@ -181,7 +190,7 @@ class MainActivity : AppCompatActivity() {
             override fun onAppStatusChanged(pluggedDevice: BluetoothDevice?, registered: Boolean) {
                 runOnUiThread {
                     statusText.text = if (registered) {
-                        "Pronto! Pareie com a TV nas configurações de Bluetooth."
+                        "Pronto! Toque em CONECTAR BT para escolher a TV."
                     } else {
                         "Falha ao registrar HID"
                     }
@@ -194,6 +203,9 @@ class MainActivity : AppCompatActivity() {
                         BluetoothProfile.STATE_CONNECTED -> {
                             connectedHost = device
                             statusText.text = "Conectado a: ${device?.name ?: "Dispositivo"}"
+                        }
+                        BluetoothProfile.STATE_CONNECTING -> {
+                            statusText.text = "Conectando a: ${device?.name ?: "Dispositivo"}..."
                         }
                         BluetoothProfile.STATE_DISCONNECTED -> {
                             connectedHost = null
@@ -208,9 +220,39 @@ class MainActivity : AppCompatActivity() {
     }
 
     @SuppressLint("MissingPermission")
+    private fun showPairedDevicesDialog() {
+        val paired = bluetoothAdapter?.bondedDevices?.toList().orEmpty()
+        if (paired.isEmpty()) {
+            Toast.makeText(this, "Nenhum dispositivo pareado. Pareie a TV nas configurações primeiro.", Toast.LENGTH_LONG).show()
+            return
+        }
+
+        val names = paired.map { "${it.name ?: "Sem nome"} (${it.address})" }.toTypedArray()
+
+        AlertDialog.Builder(this)
+            .setTitle("Escolha o dispositivo")
+            .setItems(names) { _, index ->
+                val device = paired[index]
+                statusText.text = "Tentando conectar em ${device.name ?: device.address}..."
+                val ok = hidDevice?.connect(device) ?: false
+                if (!ok) {
+                    Toast.makeText(this, "Não foi possível iniciar conexão com este dispositivo.", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNegativeButton("Cancelar", null)
+            .show()
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun disconnectHost() {
+        val host = connectedHost ?: return
+        hidDevice?.disconnect(host)
+    }
+
+    @SuppressLint("MissingPermission")
     private fun sendKey(keyCode: Int) {
         val host = connectedHost ?: run {
-            Toast.makeText(this, "Nenhuma TV conectada", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Conecte a um dispositivo em CONECTAR BT", Toast.LENGTH_SHORT).show()
             return
         }
         val press = byteArrayOf(0x00, 0x00, keyCode.toByte())
@@ -222,7 +264,7 @@ class MainActivity : AppCompatActivity() {
     @SuppressLint("MissingPermission")
     private fun sendConsumer(usageCode: Int) {
         val host = connectedHost ?: run {
-            Toast.makeText(this, "Nenhuma TV conectada", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Conecte a um dispositivo em CONECTAR BT", Toast.LENGTH_SHORT).show()
             return
         }
         val press = byteArrayOf((usageCode and 0xFF).toByte(), ((usageCode shr 8) and 0xFF).toByte())
