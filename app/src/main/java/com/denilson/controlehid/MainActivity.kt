@@ -272,13 +272,23 @@ class MainActivity : AppCompatActivity() {
         statusBox.addView(statusText)
         remoteBody.addView(statusBox)
 
-        // Linha 1: BT LISTA | RECONECTAR | POWER (sem ícone)
+        // Linha 1: BT LISTA | RECONECTAR
         remoteBody.addView(createRow(
-            createBtn("BT LISTA", "#1976D2", "#0D47A1", 92, 46, 23f) { showPairedDevicesDialog() },
-            createBtn("RECONECTAR", "#2C2C34", "#454552", 104, 46, 23f) { tryReconnectLastDevice() },
-            createBtn("POWER", "#C62828", "#8E0000", 72, 46, 23f, 11f) {
+            createBtn("BT LISTA", "#1976D2", "#0D47A1", 132, 46, 23f) { showPairedDevicesDialog() },
+            createBtn("RECONECTAR", "#2C2C34", "#454552", 132, 46, 23f) { tryReconnectLastDevice() }
+        ))
+
+        // Linha 2: POWER IR (somente infravermelho) | POWER BT (somente Bluetooth)
+        remoteBody.addView(createRow(
+            createBtn("POWER IR", "#C62828", "#8E0000", 132, 46, 23f, 12f) {
                 sendIrPower()
-                if (connectedHost != null) sendConsumer(0x0030)
+            },
+            createBtn("POWER BT", "#8E24AA", "#6A1B9A", 132, 46, 23f, 12f) {
+                if (connectedHost != null) {
+                    sendConsumer(0x0030)
+                } else {
+                    Toast.makeText(this, "Conecte no BT primeiro", Toast.LENGTH_SHORT).show()
+                }
             }
         ))
 
