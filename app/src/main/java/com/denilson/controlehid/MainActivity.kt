@@ -9,6 +9,7 @@ import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.StateListDrawable
+import android.hardware.ConsumerIrManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -34,12 +35,14 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import java.text.Normalizer
 import java.util.concurrent.Executors
+import kotlin.system.exitProcess
 
 class MainActivity : AppCompatActivity() {
 
     private var bluetoothAdapter: BluetoothAdapter? = null
     private var hidDevice: BluetoothHidDevice? = null
     private var connectedHost: BluetoothDevice? = null
+    private var irManager: ConsumerIrManager? = null
 
     private lateinit var statusText: TextView
     private lateinit var statusLed: View
@@ -49,6 +52,23 @@ class MainActivity : AppCompatActivity() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val prefsName = "controle_hid_prefs"
     private val keyLastDevice = "last_device_address"
+
+    // Código infravermelho NEC exato para o projetor Magcubic HY320 (Address 0xFF00, Command 0x14)
+    private val irPowerFreq = 38000
+    private val irPowerPattern = intArrayOf(
+        // Cabeçalho NEC (9000us pulso + 4500us pausa)
+        9000, 4500,
+        // Address Low: 0x00 (00000000)
+        560, 560, 560, 560, 560, 560, 560, 560, 560, 560, 560, 560, 560, 560, 560, 560,
+        // Address High: 0xFF (11111111)
+        560, 1690, 560, 1690, 560, 1690, 560, 1690, 560, 1690, 560, 1690, 560, 1690, 560, 1690,
+        // Command: 0x14 (LSB first: 0, 0, 1, 0, 1, 0, 0, 0)
+        560, 560, 560, 560, 560, 1690, 560, 560, 560, 1690, 560, 560, 560, 560, 560, 560,
+        // ~Command: 0xEB (LSB first: 1, 1, 0, 1, 0, 1, 1, 1)
+        560, 1690, 560, 1690, 560, 560, 560, 1690, 560, 560, 560, 1690, 560, 1690, 560, 1690,
+        // Pulso final de parada
+        560
+    )
 
     // Descritor HID combinado: ID 1 = Teclado, ID 2 = Mídia (Power/Volume/Home/Play/Skip)
     private val hidDescriptor = byteArrayOf(
@@ -89,6 +109,7 @@ class MainActivity : AppCompatActivity() {
         try {
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             setupUi()
+            initIr()
             requestIgnoreBatteryOptimization()
             checkPermissionsAndStart()
         } catch (e: Throwable) {
@@ -100,6 +121,24 @@ class MainActivity : AppCompatActivity() {
                 textSize = 15f
             }
             setContentView(tv)
+        }
+    }
+
+    private fun initIr() {
+        irManager = getSystemService(Context.CONSUMER_IR_SERVICE) as? ConsumerIrManager
+    }
+
+    private fun sendIrPower() {
+        val manager = irManager ?: (getSystemService(Context.CONSUMER_IR_SERVICE) as? ConsumerIrManager)
+        if (manager == null || !manager.hasIrEmitter()) {
+            Toast.makeText(this, "Emissor IR não encontrado neste aparelho", Toast.LENGTH_SHORT).show()
+            return
+        }
+        try {
+            manager.transmit(irPowerFreq, irPowerPattern)
+            Toast.makeText(this, "Sinal IR Power enviado!", Toast.LENGTH_SHORT).show()
+        } catch (e: Exception) {
+            Toast.makeText(this, "Erro no IR: ${e.message}", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -205,11 +244,14 @@ class MainActivity : AppCompatActivity() {
         statusBox.addView(statusText)
         remoteBody.addView(statusBox)
 
-        // Linha 1: BT | Reconectar | Power
+        // Linha 1: BT LISTA | RECONECTAR | POWER (sem ícone)
         remoteBody.addView(createRow(
             createBtn("BT LISTA", "#1976D2", "#0D47A1", 92, 46, 23f) { showPairedDevicesDialog() },
             createBtn("RECONECTAR", "#2C2C34", "#454552", 104, 46, 23f) { tryReconnectLastDevice() },
-            createBtn("⏻", "#C62828", "#8E0000", 58, 46, 23f, 18f) { sendConsumer(0x0030) }
+            createBtn("POWER", "#C62828", "#8E0000", 72, 46, 23f, 11f) {
+                sendIrPower()
+                if (connectedHost != null) sendConsumer(0x0030)
+            }
         ))
 
         // D-Pad circular
@@ -267,11 +309,12 @@ class MainActivity : AppCompatActivity() {
             createBtn("ENTER", "#26262E", "#3E3E4A", 70, 50, 22f) { sendKey(0x28) }
         ))
 
-        // Utilidades: Tela Ligada | Sair BT
-        keepScreenBtn = createBtn("TELA: ON", "#2A3B2C", "#3E5942", 128, 42, 18f, 11f) { toggleKeepScreenOn() }
+        // Utilidades: Tela Ligada | Desconectar | Sair (fecha app e desativa BT)
+        keepScreenBtn = createBtn("TELA: ON", "#2A3B2C", "#3E5942", 86, 42, 18f, 11f) { toggleKeepScreenOn() }
         remoteBody.addView(createRow(
             keepScreenBtn,
-            createBtn("DESCONECTAR", "#3A2B2B", "#5A3D3D", 128, 42, 18f, 11f) { disconnectHost() }
+            createBtn("DESCONECTAR", "#3A2B2B", "#5A3D3D", 104, 42, 18f, 10f) { disconnectHost() },
+            createBtn("SAIR", "#4A1C1C", "#7A2828", 70, 42, 18f, 11f) { exitAppAndDisableBt() }
         ))
 
         outer.addView(remoteBody)
@@ -630,6 +673,37 @@ class MainActivity : AppCompatActivity() {
         val release = byteArrayOf(0x00, 0x00)
         hidDevice?.sendReport(host, 2, press)
         hidDevice?.sendReport(host, 2, release)
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun exitAppAndDisableBt() {
+        try {
+            // 1. Desconecta do HY320 se estiver conectado
+            connectedHost?.let { host ->
+                hidDevice?.disconnect(host)
+            }
+            connectedHost = null
+            mainHandler.removeCallbacksAndMessages(null)
+
+            // 2. Desativa o Bluetooth
+            try {
+                if (bluetoothAdapter?.isEnabled == true) {
+                    bluetoothAdapter?.disable()
+                }
+            } catch (_: Exception) {
+            }
+
+            // 3. Para o serviço em primeiro plano
+            val stopIntent = Intent(this, HidKeepAliveService::class.java).apply {
+                action = HidKeepAliveService.ACTION_STOP
+            }
+            startService(stopIntent)
+        } catch (_: Exception) {
+        } finally {
+            // 4. Fecha o aplicativo completamente
+            finishAffinity()
+            exitProcess(0)
+        }
     }
 
     @SuppressLint("MissingPermission")
