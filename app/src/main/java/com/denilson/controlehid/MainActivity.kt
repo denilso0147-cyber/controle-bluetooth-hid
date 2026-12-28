@@ -51,7 +51,6 @@ class MainActivity : AppCompatActivity() {
 
     private var currentLedColor = "#FFC107"
     private var isExiting = false
-    private var isReconnecting = false
     private val mainHandler = Handler(Looper.getMainLooper())
     private val hidExecutor = Executors.newSingleThreadExecutor()
     private val prefsName = "controle_hid_prefs"
@@ -74,7 +73,7 @@ class MainActivity : AppCompatActivity() {
         560
     )
 
-    // Descritor HID combinado: ID 1 = Teclado, ID 2 = Mídia (Power/Volume/Home/Play/Skip)
+    // Descritor HID combinado: ID 1 = Teclado, ID 2 = Mídia (Power/Volume/Home/Back/Play/Skip)
     private val hidDescriptor = byteArrayOf(
         // Report ID 1: Keyboard
         0x05, 0x01, 0x09, 0x06, 0xA1.toByte(), 0x01, 0x85.toByte(), 0x01,
@@ -310,9 +309,18 @@ class MainActivity : AppCompatActivity() {
         ))
         remoteBody.addView(dpadBox)
 
-        // Navegação: Voltar | Home | Menu
+        // Navegação: Voltar (AC Back 0x0224 + longo ESC 0x29) | Home | Menu
+        val backBtn = createBtn("↩ VOLTAR", "#26262E", "#3E3E4A", 88, 48, 22f) {
+            sendConsumer(0x0224)
+        }
+        backBtn.setOnLongClickListener {
+            it.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+            sendKey(0x29)
+            true
+        }
+
         remoteBody.addView(createRow(
-            createBtn("↩ VOLTAR", "#26262E", "#3E3E4A", 88, 48, 22f) { sendKey(0x29) },
+            backBtn,
             createBtn("⌂ HOME", "#26262E", "#3E3E4A", 84, 48, 22f) { sendConsumer(0x0223) },
             createBtn("☰ MENU", "#26262E", "#3E3E4A", 84, 48, 22f) { sendKey(0x65) }
         ))
@@ -665,6 +673,32 @@ class MainActivity : AppCompatActivity() {
     }
 
     @SuppressLint("MissingPermission")
+    private fun checkA2dpConflict(device: BluetoothDevice) {
+        bluetoothAdapter?.getProfileProxy(this, object : BluetoothProfile.ServiceListener {
+            override fun onServiceConnected(profile: Int, proxy: BluetoothProfile?) {
+                if (profile == BluetoothProfile.A2DP && proxy != null) {
+                    val isAudioConnected = proxy.connectedDevices.any { it.address == device.address }
+                    bluetoothAdapter?.closeProfileProxy(BluetoothProfile.A2DP, proxy)
+                    if (isAudioConnected) {
+                        runOnUiThread {
+                            AlertDialog.Builder(this@MainActivity)
+                                .setTitle("Áudio de mídia ativado")
+                                .setMessage("O ${device.name ?: "dispositivo"} está conectado como Áudio de mídia. Desative essa opção nas configurações do Bluetooth para evitar quedas no controle.")
+                                .setPositiveButton("Abrir Bluetooth") { _, _ ->
+                                    startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
+                                }
+                                .setNegativeButton("Agora não", null)
+                                .show()
+                        }
+                    }
+                }
+            }
+
+            override fun onServiceDisconnected(profile: Int) {}
+        }, BluetoothProfile.A2DP)
+    }
+
+    @SuppressLint("MissingPermission")
     private fun registerHidApp() {
         val sdp = BluetoothHidDeviceAppSdpSettings(
             "Controle Remoto TV",
@@ -677,8 +711,7 @@ class MainActivity : AppCompatActivity() {
         val callback = object : BluetoothHidDevice.Callback() {
             override fun onAppStatusChanged(pluggedDevice: BluetoothDevice?, registered: Boolean) {
                 if (registered) {
-                    updateStatus("Pronto! Toque em BT LISTA.", "#FFC107")
-                    mainHandler.postDelayed({ if (!isExiting) tryReconnectLastDevice() }, 800)
+                    updateStatus("Pronto! Toque em BT LISTA ou RECONECTAR.", "#FFC107")
                 } else {
                     updateStatus("Falha ao registrar HID", "#E53935")
                 }
@@ -689,23 +722,16 @@ class MainActivity : AppCompatActivity() {
                 when (state) {
                     BluetoothProfile.STATE_CONNECTED -> {
                         connectedHost = device
-                        isReconnecting = false
                         device?.address?.let { saveLastDevice(it) }
                         updateStatus("Conectado: ${device?.name ?: "Dispositivo"}", "#4CAF50")
+                        device?.let { checkA2dpConflict(it) }
                     }
                     BluetoothProfile.STATE_CONNECTING -> {
                         updateStatus("Conectando: ${device?.name ?: "Dispositivo"}...", "#FFC107")
                     }
                     BluetoothProfile.STATE_DISCONNECTED -> {
                         connectedHost = null
-                        isReconnecting = false
-                        updateStatus("Desconectado — reconectando...", "#E53935")
-                        mainHandler.postDelayed({
-                            if (!isExiting && connectedHost == null && !isReconnecting) {
-                                isReconnecting = true
-                                tryReconnectLastDevice()
-                            }
-                        }, 4000)
+                        updateStatus("Desconectado — toque em RECONECTAR", "#E53935")
                     }
                 }
             }
@@ -725,9 +751,15 @@ class MainActivity : AppCompatActivity() {
     private fun tryReconnectLastDevice() {
         if (isExiting) return
         val lastAddress = getSharedPreferences(prefsName, Context.MODE_PRIVATE)
-            .getString(keyLastDevice, null) ?: return
-        val device = bluetoothAdapter?.bondedDevices?.firstOrNull { it.address == lastAddress } ?: return
-        updateStatus("Reconectando em ${device.name ?: device.address}...", "#FFC107")
+            .getString(keyLastDevice, null) ?: run {
+                Toast.makeText(this, "Nenhum aparelho salvo. Use BT LISTA primeiro.", Toast.LENGTH_SHORT).show()
+                return
+            }
+        val device = bluetoothAdapter?.bondedDevices?.firstOrNull { it.address == lastAddress } ?: run {
+            Toast.makeText(this, "Dispositivo salvo não encontrado nos pareados.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        updateStatus("Conectando em ${device.name ?: device.address}...", "#FFC107")
         hidDevice?.connect(device)
     }
 
