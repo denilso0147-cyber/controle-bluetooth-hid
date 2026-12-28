@@ -7,18 +7,32 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.StateListDrawable
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.PowerManager
+import android.provider.Settings
+import android.text.Editable
+import android.text.TextWatcher
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
+import android.view.View
+import android.view.WindowManager
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import java.text.Normalizer
 import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity() {
@@ -28,8 +42,15 @@ class MainActivity : AppCompatActivity() {
     private var connectedHost: BluetoothDevice? = null
 
     private lateinit var statusText: TextView
+    private lateinit var statusLed: View
+    private lateinit var keepScreenBtn: Button
 
-    // Descritor HID combinado: ID 1 = Teclado, ID 2 = Mídia (Power/Volume/Home/Play)
+    private var keepScreenOn = true
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val prefsName = "controle_hid_prefs"
+    private val keyLastDevice = "last_device_address"
+
+    // Descritor HID combinado: ID 1 = Teclado, ID 2 = Mídia (Power/Volume/Home/Play/Skip)
     private val hidDescriptor = byteArrayOf(
         // Report ID 1: Keyboard
         0x05, 0x01, 0x09, 0x06, 0xA1.toByte(), 0x01, 0x85.toByte(), 0x01,
@@ -51,16 +72,24 @@ class MainActivity : AppCompatActivity() {
         ActivityResultContracts.RequestMultiplePermissions()
     ) { permissions ->
         if (permissions.values.all { it }) {
-            initBluetoothHid()
+            ensureBluetoothEnabledAndStart()
         } else {
-            statusText.text = "Permissões de Bluetooth negadas"
+            updateStatus("Permissão de Bluetooth negada", "#E53935")
         }
+    }
+
+    private val enableBtLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) {
+        initBluetoothHid()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         try {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             setupUi()
+            requestIgnoreBatteryOptimization()
             checkPermissionsAndStart()
         } catch (e: Throwable) {
             val tv = TextView(this).apply {
@@ -74,137 +103,323 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun requestIgnoreBatteryOptimization() {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                if (!pm.isIgnoringBatteryOptimizations(packageName)) {
+                    val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                        data = Uri.parse("package:$packageName")
+                    }
+                    startActivity(intent)
+                }
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun dp(value: Float): Float = value * resources.displayMetrics.density
+
+    private fun createRoundedDrawable(colorHex: String, radiusDp: Float, strokeHex: String? = null, strokeWidth: Int = 2): GradientDrawable {
+        return GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(radiusDp)
+            setColor(Color.parseColor(colorHex))
+            if (strokeHex != null) {
+                setStroke(strokeWidth, Color.parseColor(strokeHex))
+            }
+        }
+    }
+
+    private fun createButtonSelector(normalHex: String, pressedHex: String, radiusDp: Float, strokeHex: String = "#3A3A46"): StateListDrawable {
+        return StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_pressed), createRoundedDrawable(pressedHex, radiusDp, strokeHex, 2))
+            addState(intArrayOf(), createRoundedDrawable(normalHex, radiusDp, strokeHex, 1))
+        }
+    }
+
+    private fun updateStatus(message: String, ledColorHex: String) {
+        runOnUiThread {
+            statusText.text = message
+            statusLed.background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.parseColor(ledColorHex))
+            }
+        }
+    }
+
     private fun setupUi() {
-        val root = LinearLayout(this).apply {
+        val scroll = ScrollView(this).apply {
+            setBackgroundColor(Color.parseColor("#0D0D0F"))
+            isFillViewport = true
+        }
+
+        val outer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(dp(12f).toInt(), dp(14f).toInt(), dp(12f).toInt(), dp(14f).toInt())
+        }
+
+        val remoteBody = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            setBackgroundColor(Color.parseColor("#121212"))
-            setPadding(32, 64, 32, 32)
+            background = createRoundedDrawable("#1A1A1F", 38f, "#2E2E38", 3)
+            setPadding(dp(14f).toInt(), dp(18f).toInt(), dp(14f).toInt(), dp(20f).toInt())
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        // Visor de status com LED colorido
+        val statusBox = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            background = createRoundedDrawable("#111116", 16f, "#262633", 2)
+            setPadding(dp(12f).toInt(), dp(10f).toInt(), dp(12f).toInt(), dp(10f).toInt())
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                setMargins(0, 0, 0, dp(14f).toInt())
+            }
+        }
+
+        statusLed = View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(10f).toInt(), dp(10f).toInt()).apply {
+                setMargins(0, 0, dp(8f).toInt(), 0)
+            }
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.parseColor("#FFC107"))
+            }
         }
 
         statusText = TextView(this).apply {
-            text = "Iniciando Bluetooth HID..."
-            setTextColor(Color.WHITE)
-            textSize = 15f
+            text = "Iniciando controle..."
+            setTextColor(Color.parseColor("#D6EBFF"))
+            textSize = 13f
             gravity = Gravity.CENTER
-            setPadding(0, 0, 0, 24)
         }
-        root.addView(statusText)
+        statusBox.addView(statusLed)
+        statusBox.addView(statusText)
+        remoteBody.addView(statusBox)
 
-        // Barra de Conexão Bluetooth e Power
-        root.addView(createRow(
-            createBtn("CONECTAR BT", "#1E88E5") { showPairedDevicesDialog() },
-            createBtn("DESCONECTAR", "#555555") { disconnectHost() },
-            createBtn("POWER", "#D32F2F") { sendConsumer(0x0030) }
+        // Linha 1: BT | Reconectar | Power
+        remoteBody.addView(createRow(
+            createBtn("BT LISTA", "#1976D2", "#0D47A1", 92, 46, 23f) { showPairedDevicesDialog() },
+            createBtn("RECONECTAR", "#2C2C34", "#454552", 104, 46, 23f) { tryReconnectLastDevice() },
+            createBtn("⏻", "#C62828", "#8E0000", 58, 46, 23f, 18f) { sendConsumer(0x0030) }
         ))
 
-        // Linha Superior: Voltar | Home | Play/Pause
-        root.addView(createRow(
-            createBtn("VOLTAR") { sendKey(0x29) },
-            createBtn("HOME") { sendConsumer(0x0223) },
-            createBtn("PLAY") { sendConsumer(0x00CD) }
+        // D-Pad circular
+        val dpadBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            background = createRoundedDrawable("#141418", 110f, "#262630", 2)
+            setPadding(dp(10f).toInt(), dp(10f).toInt(), dp(10f).toInt(), dp(10f).toInt())
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                setMargins(0, dp(14f).toInt(), 0, dp(14f).toInt())
+            }
+        }
+
+        dpadBox.addView(createRow(
+            createBtn("▲", "#24242C", "#3A3A48", 64, 54, 20f, 18f) { sendKey(0x52) }
+        ))
+        dpadBox.addView(createRow(
+            createBtn("◄", "#24242C", "#3A3A48", 64, 54, 20f, 18f) { sendKey(0x50) },
+            createBtn("OK", "#1E88E5", "#1565C0", 72, 60, 30f, 15f) { sendKey(0x28) },
+            createBtn("►", "#24242C", "#3A3A48", 64, 54, 20f, 18f) { sendKey(0x4F) }
+        ))
+        dpadBox.addView(createRow(
+            createBtn("▼", "#24242C", "#3A3A48", 64, 54, 20f, 18f) { sendKey(0x51) }
+        ))
+        remoteBody.addView(dpadBox)
+
+        // Navegação: Voltar | Home | Menu
+        remoteBody.addView(createRow(
+            createBtn("↩ VOLTAR", "#26262E", "#3E3E4A", 88, 48, 22f) { sendKey(0x29) },
+            createBtn("⌂ HOME", "#26262E", "#3E3E4A", 84, 48, 22f) { sendConsumer(0x0223) },
+            createBtn("☰ MENU", "#26262E", "#3E3E4A", 84, 48, 22f) { sendKey(0x65) }
         ))
 
-        // D-Pad: Cima
-        root.addView(createRow(createBtn("▲") { sendKey(0x52) }))
-        // D-Pad: Esquerda | OK | Direita
-        root.addView(createRow(
-            createBtn("◄") { sendKey(0x50) },
-            createBtn("OK", "#3E3E3E") { sendKey(0x28) },
-            createBtn("►") { sendKey(0x4F) }
+        // Mídia: -10s | Play/Pause | +10s
+        remoteBody.addView(createRow(
+            createBtn("⏪ -10s", "#26262E", "#3E3E4A", 84, 48, 22f) { sendConsumer(0x00B4) },
+            createBtn("⏯ PLAY", "#26262E", "#3E3E4A", 88, 48, 22f) { sendConsumer(0x00CD) },
+            createBtn("⏩ +10s", "#26262E", "#3E3E4A", 84, 48, 22f) { sendConsumer(0x00B3) }
         ))
-        // D-Pad: Baixo
-        root.addView(createRow(createBtn("▼") { sendKey(0x51) }))
 
         // Volume: - | Mudo | +
-        root.addView(createRow(
-            createBtn("VOL -") { sendConsumer(0x00EA) },
-            createBtn("MUDO") { sendConsumer(0x00E2) },
-            createBtn("VOL +") { sendConsumer(0x00E9) }
+        remoteBody.addView(createRow(
+            createBtn("VOL -", "#26262E", "#3E3E4A", 84, 48, 22f) { sendConsumer(0x00EA) },
+            createBtn("MUDO", "#343440", "#4D4D5E", 84, 48, 22f) { sendConsumer(0x00E2) },
+            createBtn("VOL +", "#26262E", "#3E3E4A", 84, 48, 22f) { sendConsumer(0x00E9) }
         ))
 
-        // Barra de Teclado: Apagar | Teclado | Enter
-        root.addView(createRow(
-            createBtn("⌫ APAGAR", "#424242") { sendKey(0x2A) },
-            createBtn("TECLADO", "#2E7D32") { showKeyboardDialog() },
-            createBtn("ENTER", "#424242") { sendKey(0x28) }
+        // Teclado: Apagar (0x2A Backspace) | Teclado | Enter
+        remoteBody.addView(createRow(
+            createBtn("⌫ APAGAR", "#3A2326", "#5C3136", 92, 50, 22f) { sendKey(0x2A) },
+            createBtn("⌨ TECLADO", "#2E7D32", "#1B5E20", 98, 50, 22f) { showKeyboardDialog() },
+            createBtn("ENTER", "#26262E", "#3E3E4A", 70, 50, 22f) { sendKey(0x28) }
         ))
 
-        setContentView(root)
+        // Utilidades: Tela Ligada | Sair BT
+        keepScreenBtn = createBtn("TELA: ON", "#2A3B2C", "#3E5942", 128, 42, 18f, 11f) { toggleKeepScreenOn() }
+        remoteBody.addView(createRow(
+            keepScreenBtn,
+            createBtn("DESCONECTAR", "#3A2B2B", "#5A3D3D", 128, 42, 18f, 11f) { disconnectHost() }
+        ))
+
+        outer.addView(remoteBody)
+        scroll.addView(outer)
+        setContentView(scroll)
+    }
+
+    private fun toggleKeepScreenOn() {
+        keepScreenOn = !keepScreenOn
+        if (keepScreenOn) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            keepScreenBtn.text = "TELA: ON"
+            keepScreenBtn.background = createButtonSelector("#2A3B2C", "#3E5942", 18f)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            keepScreenBtn.text = "TELA: OFF"
+            keepScreenBtn.background = createButtonSelector("#2C2C34", "#454552", 18f)
+        }
     }
 
     private fun createRow(vararg buttons: Button): LinearLayout {
         return LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
-            setPadding(0, 12, 0, 12)
+            setPadding(0, dp(3f).toInt(), 0, dp(3f).toInt())
             buttons.forEach { addView(it) }
         }
     }
 
-    private fun createBtn(label: String, bgColor: String = "#2A2A2A", action: () -> Unit): Button {
+    private fun createBtn(
+        label: String,
+        bgColor: String = "#2A2A32",
+        pressedColor: String = "#40404C",
+        widthDp: Int = 84,
+        heightDp: Int = 50,
+        radiusDp: Float = 20f,
+        textSp: Float = 12f,
+        action: () -> Unit
+    ): Button {
         return Button(this).apply {
             text = label
             setTextColor(Color.WHITE)
-            setBackgroundColor(Color.parseColor(bgColor))
-            textSize = 13f
-            val params = LinearLayout.LayoutParams(240, 150).apply {
-                setMargins(10, 10, 10, 10)
+            background = createButtonSelector(bgColor, pressedColor, radiusDp)
+            textSize = textSp
+            isAllCaps = false
+            isHapticFeedbackEnabled = true
+            layoutParams = LinearLayout.LayoutParams(
+                dp(widthDp.toFloat()).toInt(),
+                dp(heightDp.toFloat()).toInt()
+            ).apply {
+                setMargins(dp(4f).toInt(), dp(3f).toInt(), dp(4f).toInt(), dp(3f).toInt())
             }
-            layoutParams = params
-            setOnClickListener { action() }
+            setOnClickListener {
+                it.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                action()
+            }
         }
     }
 
     private fun showKeyboardDialog() {
         if (connectedHost == null) {
-            Toast.makeText(this, "Conecte a um dispositivo em CONECTAR BT primeiro", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Conecte a um dispositivo em BT LISTA primeiro", Toast.LENGTH_SHORT).show()
             return
         }
 
-        val input = EditText(this).apply {
-            hint = "Digite o texto para enviar..."
-            setSingleLine(true)
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16f).toInt(), dp(12f).toInt(), dp(16f).toInt(), dp(4f).toInt())
         }
 
-        AlertDialog.Builder(this)
-            .setTitle("Teclado Bluetooth")
-            .setView(input)
-            .setPositiveButton("Enviar") { _, _ ->
-                sendText(input.text.toString())
+        val input = EditText(this).apply {
+            hint = "Digite aqui (envio ao vivo ativado)..."
+            setSingleLine(true)
+        }
+        container.addView(input)
+
+        val quickRow = createRow(
+            createBtn("ESPAÇO", "#2C2C34", "#454552", 90, 40, 14f, 11f) { sendKey(0x2C) },
+            createBtn("⌫ APAGAR", "#3A2326", "#5C3136", 90, 40, 14f, 11f) { sendKey(0x2A) },
+            createBtn("ENTER", "#1E88E5", "#1565C0", 80, 40, 14f, 11f) { sendKey(0x28) }
+        )
+        container.addView(quickRow)
+
+        var lastText = ""
+        input.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                val current = s?.toString() ?: ""
+                if (current.length > lastText.length && current.startsWith(lastText)) {
+                    val added = current.substring(lastText.length)
+                    sendText(added)
+                } else if (current.length < lastText.length && lastText.startsWith(current)) {
+                    val diff = lastText.length - current.length
+                    Thread {
+                        repeat(diff) {
+                            sendKey(0x2A)
+                            Thread.sleep(40)
+                        }
+                    }.start()
+                }
+                lastText = current
             }
-            .setNeutralButton("Enviar + Enter") { _, _ ->
-                sendText(input.text.toString(), sendEnter = true)
+            override fun afterTextChanged(s: Editable?) {}
+        })
+
+        AlertDialog.Builder(this)
+            .setTitle("Teclado Bluetooth (Ao Vivo)")
+            .setView(container)
+            .setPositiveButton("Enviar + Enter") { _, _ ->
+                sendKey(0x28)
+            }
+            .setNeutralButton("Limpar") { _, _ ->
+                input.setText("")
             }
             .setNegativeButton("Fechar", null)
             .show()
     }
 
+    private fun normalizeChar(ch: Char): Char {
+        if (ch == 'ç') return 'c'
+        if (ch == 'Ç') return 'C'
+        val normalized = Normalizer.normalize(ch.toString(), Normalizer.Form.NFD)
+        return normalized.replace(Regex("\\p{InCombiningDiacriticalMarks}+"), "").firstOrNull() ?: ch
+    }
+
     @SuppressLint("MissingPermission")
     private fun sendText(text: String, sendEnter: Boolean = false) {
         if (text.isEmpty() && !sendEnter) return
-        val host = connectedHost ?: run {
-            Toast.makeText(this, "Conecte a um dispositivo em CONECTAR BT", Toast.LENGTH_SHORT).show()
-            return
-        }
+        val host = connectedHost ?: return
 
         Thread {
-            for (ch in text) {
+            for (raw in text) {
+                val ch = normalizeChar(raw)
                 val (modifier, keyCode) = charToHid(ch)
                 if (keyCode != 0) {
                     val press = byteArrayOf(modifier.toByte(), 0x00, keyCode.toByte())
                     val release = byteArrayOf(0x00, 0x00, 0x00)
                     hidDevice?.sendReport(host, 1, press)
-                    Thread.sleep(40)
+                    Thread.sleep(35)
                     hidDevice?.sendReport(host, 1, release)
-                    Thread.sleep(60)
+                    Thread.sleep(45)
                 }
             }
             if (sendEnter) {
                 val pressEnter = byteArrayOf(0x00, 0x00, 0x28)
                 val releaseEnter = byteArrayOf(0x00, 0x00, 0x00)
                 hidDevice?.sendReport(host, 1, pressEnter)
-                Thread.sleep(40)
+                Thread.sleep(35)
                 hidDevice?.sendReport(host, 1, releaseEnter)
             }
         }.start()
@@ -245,6 +460,26 @@ class MainActivity : AppCompatActivity() {
         if (needed.isNotEmpty()) {
             permissionLauncher.launch(needed.toTypedArray())
         } else {
+            ensureBluetoothEnabledAndStart()
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun ensureBluetoothEnabledAndStart() {
+        val manager = getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
+        bluetoothAdapter = manager.adapter
+        if (bluetoothAdapter == null) {
+            updateStatus("Bluetooth não suportado", "#E53935")
+            return
+        }
+        if (!bluetoothAdapter!!.isEnabled) {
+            updateStatus("Ative o Bluetooth...", "#FFC107")
+            try {
+                enableBtLauncher.launch(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE))
+            } catch (_: Exception) {
+                initBluetoothHid()
+            }
+        } else {
             initBluetoothHid()
         }
     }
@@ -259,13 +494,12 @@ class MainActivity : AppCompatActivity() {
                 startService(serviceIntent)
             }
         } catch (_: Exception) {
-            // Se o sistema bloquear o serviço em segundo plano, o app continua abrindo normalmente
         }
 
         val manager = getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
         bluetoothAdapter = manager.adapter
         if (bluetoothAdapter == null || !bluetoothAdapter!!.isEnabled) {
-            statusText.text = "Ative o Bluetooth do celular!"
+            updateStatus("Ative o Bluetooth do celular!", "#FFC107")
             return
         }
 
@@ -295,35 +529,52 @@ class MainActivity : AppCompatActivity() {
 
         val callback = object : BluetoothHidDevice.Callback() {
             override fun onAppStatusChanged(pluggedDevice: BluetoothDevice?, registered: Boolean) {
-                runOnUiThread {
-                    statusText.text = if (registered) {
-                        "Pronto! Toque em CONECTAR BT para escolher a TV."
-                    } else {
-                        "Falha ao registrar HID"
-                    }
+                if (registered) {
+                    updateStatus("Pronto! Toque em BT LISTA.", "#FFC107")
+                    mainHandler.postDelayed({ tryReconnectLastDevice() }, 800)
+                } else {
+                    updateStatus("Falha ao registrar HID", "#E53935")
                 }
             }
 
             override fun onConnectionStateChanged(device: BluetoothDevice?, state: Int) {
-                runOnUiThread {
-                    when (state) {
-                        BluetoothProfile.STATE_CONNECTED -> {
-                            connectedHost = device
-                            statusText.text = "Conectado a: ${device?.name ?: "Dispositivo"}"
-                        }
-                        BluetoothProfile.STATE_CONNECTING -> {
-                            statusText.text = "Conectando a: ${device?.name ?: "Dispositivo"}..."
-                        }
-                        BluetoothProfile.STATE_DISCONNECTED -> {
-                            connectedHost = null
-                            statusText.text = "Desconectado"
-                        }
+                when (state) {
+                    BluetoothProfile.STATE_CONNECTED -> {
+                        connectedHost = device
+                        device?.address?.let { saveLastDevice(it) }
+                        updateStatus("Conectado: ${device?.name ?: "Dispositivo"}", "#4CAF50")
+                    }
+                    BluetoothProfile.STATE_CONNECTING -> {
+                        updateStatus("Conectando: ${device?.name ?: "Dispositivo"}...", "#FFC107")
+                    }
+                    BluetoothProfile.STATE_DISCONNECTED -> {
+                        connectedHost = null
+                        updateStatus("Desconectado — reconectando...", "#E53935")
+                        mainHandler.postDelayed({
+                            if (connectedHost == null) tryReconnectLastDevice()
+                        }, 2500)
                     }
                 }
             }
         }
 
         hidDevice?.registerApp(sdp, null, null, Executors.newSingleThreadExecutor(), callback)
+    }
+
+    private fun saveLastDevice(address: String) {
+        getSharedPreferences(prefsName, Context.MODE_PRIVATE)
+            .edit()
+            .putString(keyLastDevice, address)
+            .apply()
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun tryReconnectLastDevice() {
+        val lastAddress = getSharedPreferences(prefsName, Context.MODE_PRIVATE)
+            .getString(keyLastDevice, null) ?: return
+        val device = bluetoothAdapter?.bondedDevices?.firstOrNull { it.address == lastAddress } ?: return
+        updateStatus("Reconectando em ${device.name ?: device.address}...", "#FFC107")
+        hidDevice?.connect(device)
     }
 
     @SuppressLint("MissingPermission")
@@ -340,7 +591,8 @@ class MainActivity : AppCompatActivity() {
             .setTitle("Escolha o dispositivo")
             .setItems(names) { _, index ->
                 val device = paired[index]
-                statusText.text = "Tentando conectar em ${device.name ?: device.address}..."
+                saveLastDevice(device.address)
+                updateStatus("Conectando em ${device.name ?: device.address}...", "#FFC107")
                 val ok = hidDevice?.connect(device) ?: false
                 if (!ok) {
                     Toast.makeText(this, "Não foi possível iniciar conexão com este dispositivo.", Toast.LENGTH_SHORT).show()
@@ -359,7 +611,7 @@ class MainActivity : AppCompatActivity() {
     @SuppressLint("MissingPermission")
     private fun sendKey(keyCode: Int, modifier: Int = 0) {
         val host = connectedHost ?: run {
-            Toast.makeText(this, "Conecte a um dispositivo em CONECTAR BT", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Conecte a um dispositivo em BT LISTA", Toast.LENGTH_SHORT).show()
             return
         }
         val press = byteArrayOf(modifier.toByte(), 0x00, keyCode.toByte())
@@ -371,7 +623,7 @@ class MainActivity : AppCompatActivity() {
     @SuppressLint("MissingPermission")
     private fun sendConsumer(usageCode: Int) {
         val host = connectedHost ?: run {
-            Toast.makeText(this, "Conecte a um dispositivo em CONECTAR BT", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Conecte a um dispositivo em BT LISTA", Toast.LENGTH_SHORT).show()
             return
         }
         val press = byteArrayOf((usageCode and 0xFF).toByte(), ((usageCode shr 8) and 0xFF).toByte())
@@ -382,6 +634,7 @@ class MainActivity : AppCompatActivity() {
 
     @SuppressLint("MissingPermission")
     override fun onDestroy() {
+        mainHandler.removeCallbacksAndMessages(null)
         super.onDestroy()
     }
 }
