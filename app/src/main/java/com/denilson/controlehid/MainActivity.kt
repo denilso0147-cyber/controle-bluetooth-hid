@@ -9,10 +9,12 @@ import android.graphics.drawable.StateListDrawable
 import android.hardware.ConsumerIrManager
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
+import android.net.wifi.WifiManager
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.text.Editable
+import android.text.InputType
 import android.text.TextWatcher
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
@@ -20,6 +22,7 @@ import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
@@ -31,31 +34,57 @@ import androidx.appcompat.app.AppCompatActivity
 import dadb.AdbKeyPair
 import dadb.Dadb
 import java.io.File
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.text.Normalizer
 import java.util.concurrent.Executors
 import kotlin.math.abs
-import kotlin.system.exitProcess
 
 class MainActivity : AppCompatActivity() {
 
-    private var dadb: Dadb? = null
-    private var irManager: ConsumerIrManager? = null
-    private var isConnected = false
-    private var isConnecting = false
+    @Volatile private var dadb: Dadb? = null
+    @Volatile private var isConnected = false
+    @Volatile private var isConnecting = false
+    @Volatile private var screenWidth = 1920
+    @Volatile private var screenHeight = 1080
+    @Volatile private var isResolvingService = false
 
+    private var irManager: ConsumerIrManager? = null
     private var nsdManager: NsdManager? = null
     private var discoveryListener: NsdManager.DiscoveryListener? = null
+    private var multicastLock: WifiManager.MulticastLock? = null
+    private val nsdQueue = ArrayDeque<NsdServiceInfo>()
 
     private lateinit var statusText: TextView
     private lateinit var statusLed: View
 
     private var currentLedColor = "#FFC107"
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val repeatHandler = Handler(Looper.getMainLooper())
     private val adbExecutor = Executors.newSingleThreadExecutor()
+
+    private val reconnectRunnable = Runnable {
+        if (!isConnected && !isConnecting && !isFinishing && !isDestroyed) {
+            connectAdb(silent = true)
+        }
+    }
+
+    private val nsdTimeoutRunnable = Runnable {
+        if (discoveryListener != null) {
+            stopNsdDiscovery()
+            activeSearchStatusLabel?.let { label ->
+                if (label.text.toString().startsWith("Procurando")) {
+                    label.text = "Nenhum ADB encontrado automaticamente"
+                }
+            }
+        }
+    }
+    private var activeSearchStatusLabel: TextView? = null
 
     private val prefsName = "controle_wifi_prefs"
     private val keyIp = "projector_ip"
     private val keyPort = "projector_port"
+    private val keyPkgPrefix = "pkg_"
     private val defaultIp = ""
     private val defaultPort = 5555
 
@@ -96,7 +125,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // Opção 2: Reconexão automática ao voltar para o app
     override fun onResume() {
         super.onResume()
         if (!isConnected && !isConnecting && getSavedIp().isNotBlank()) {
@@ -104,21 +132,35 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    override fun onPause() {
+        repeatHandler.removeCallbacksAndMessages(null)
+        mainHandler.removeCallbacks(reconnectRunnable)
+        stopNsdDiscovery()
+        super.onPause()
+    }
+
     // Volume físico do Xiaomi Mi 9 controla o volume do HY320 via Wi-Fi
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         if (isConnected) {
             when (keyCode) {
                 KeyEvent.KEYCODE_VOLUME_UP -> {
-                    sendKeyEvent(24) // KEYCODE_VOLUME_UP
+                    sendKeyEvent(24)
                     return true
                 }
                 KeyEvent.KEYCODE_VOLUME_DOWN -> {
-                    sendKeyEvent(25) // KEYCODE_VOLUME_DOWN
+                    sendKeyEvent(25)
                     return true
                 }
             }
         }
         return super.onKeyDown(keyCode, event)
+    }
+
+    override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean {
+        if (isConnected && (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN)) {
+            return true
+        }
+        return super.onKeyUp(keyCode, event)
     }
 
     private fun initIr() {
@@ -140,22 +182,27 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun getSavedIp(): String {
-        return getSharedPreferences(prefsName, Context.MODE_PRIVATE)
-            .getString(keyIp, defaultIp) ?: defaultIp
-    }
+    private fun prefs() = getSharedPreferences(prefsName, Context.MODE_PRIVATE)
 
-    private fun getSavedPort(): Int {
-        return getSharedPreferences(prefsName, Context.MODE_PRIVATE)
-            .getInt(keyPort, defaultPort)
-    }
+    private fun getSavedIp(): String = prefs().getString(keyIp, defaultIp) ?: defaultIp
+
+    private fun getSavedPort(): Int = prefs().getInt(keyPort, defaultPort)
 
     private fun saveHost(ip: String, port: Int) {
-        getSharedPreferences(prefsName, Context.MODE_PRIVATE)
-            .edit()
+        prefs().edit()
             .putString(keyIp, ip)
             .putInt(keyPort, port)
             .apply()
+    }
+
+    private fun getCachedPackage(appKey: String): String? =
+        prefs().getString(keyPkgPrefix + appKey, null)
+
+    private fun saveCachedPackage(appKey: String, pkg: String?) {
+        val editor = prefs().edit()
+        if (pkg.isNullOrBlank()) editor.remove(keyPkgPrefix + appKey)
+        else editor.putString(keyPkgPrefix + appKey, pkg)
+        editor.apply()
     }
 
     private fun loadOrCreateKeyPair(): AdbKeyPair {
@@ -165,6 +212,24 @@ class MainActivity : AppCompatActivity() {
             AdbKeyPair.generate(priv, pub)
         }
         return AdbKeyPair.read(priv, pub)
+    }
+
+    private fun runAdbTask(block: () -> Unit) {
+        if (adbExecutor.isShutdown) return
+        try {
+            adbExecutor.execute(block)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun closeClientAsync(client: Dadb?) {
+        if (client == null) return
+        Thread {
+            try {
+                client.close()
+            } catch (_: Exception) {
+            }
+        }.start()
     }
 
     private fun connectAdb(silent: Boolean = false) {
@@ -177,16 +242,30 @@ class MainActivity : AppCompatActivity() {
         }
         if (isConnecting) return
         isConnecting = true
+        mainHandler.removeCallbacks(reconnectRunnable)
         updateStatus("Conectando em $ip:$port...", "#FFC107")
 
-        adbExecutor.execute {
+        runAdbTask {
             try {
-                dadb?.close()
+                val oldClient = dadb
+                dadb = null
+                isConnected = false
+                try {
+                    oldClient?.close()
+                } catch (_: Exception) {
+                }
+
+                // Checagem rápida de 1,5s para não prender a fila quando o HY320 está desligado
+                Socket().use { socket ->
+                    socket.connect(InetSocketAddress(ip, port), 1500)
+                }
+
                 val keyPair = loadOrCreateKeyPair()
                 val client = Dadb.create(ip, port, keyPair)
                 client.shell("echo ok")
                 dadb = client
                 isConnected = true
+                fetchScreenSize(client)
                 updateStatus("Wi-Fi Conectado: $ip", "#4CAF50")
             } catch (_: Exception) {
                 isConnected = false
@@ -198,22 +277,54 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun sendShell(command: String, onDone: ((String) -> Unit)? = null) {
+    private fun fetchScreenSize(client: Dadb) {
+        try {
+            val out = client.shell("wm size").allOutput
+            val overrideMatch = Regex("""Override size:\s*(\d+)x(\d+)""").find(out)
+            val physicalMatch = Regex("""Physical size:\s*(\d+)x(\d+)""").find(out)
+            val match = overrideMatch ?: physicalMatch
+            if (match != null) {
+                val w = match.groupValues[1].toIntOrNull()
+                val h = match.groupValues[2].toIntOrNull()
+                if (w != null && h != null && w > 0 && h > 0) {
+                    screenWidth = w
+                    screenHeight = h
+                }
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun handleConnectionLost() {
+        val oldClient = dadb
+        dadb = null
+        val wasConnected = isConnected
+        isConnected = false
+        try {
+            oldClient?.close()
+        } catch (_: Exception) {
+        }
+        if (wasConnected) {
+            updateStatus("Conexão perdida — reconectando...", "#E53935")
+            mainHandler.removeCallbacks(reconnectRunnable)
+            mainHandler.postDelayed(reconnectRunnable, 2000)
+        }
+    }
+
+    private fun sendShell(command: String) {
         val client = dadb
         if (!isConnected || client == null) {
-            Toast.makeText(this, "Desconectado — toque em RECONECTAR", Toast.LENGTH_SHORT).show()
+            runOnUiThread {
+                Toast.makeText(this, "Desconectado — toque em RECONECTAR", Toast.LENGTH_SHORT).show()
+            }
             return
         }
-        adbExecutor.execute {
+        runAdbTask {
             try {
-                val res = client.shell(command)
+                client.shell(command)
                 blinkLed()
-                if (onDone != null) {
-                    runOnUiThread { onDone(res.allOutput.trim()) }
-                }
             } catch (_: Exception) {
-                isConnected = false
-                updateStatus("Conexão perdida — reconectando...", "#E53935")
+                handleConnectionLost()
             }
         }
     }
@@ -222,47 +333,94 @@ class MainActivity : AppCompatActivity() {
         sendShell("input keyevent $keyCode")
     }
 
-    // Opção 1: Abrir apps (YouTube, Netflix, UniTV) com busca automática de pacote
-    private fun launchApp(appName: String, candidatePackages: List<String>, searchKeyword: String) {
+    private fun sendBackspaces(count: Int) {
+        if (count <= 0) return
+        if (count == 1) {
+            sendKeyEvent(67)
+        } else {
+            val safeCount = count.coerceAtMost(200)
+            sendShell("i=0; while [ \$i -lt $safeCount ]; do input keyevent 67; i=\$((i+1)); done")
+        }
+    }
+
+    // Atalhos de apps com cache de pacote e suporte a LEANBACK_LAUNCHER
+    private fun launchApp(appKey: String, appName: String, candidatePackages: List<String>, searchKeyword: String) {
         val client = dadb
         if (!isConnected || client == null) {
             Toast.makeText(this, "Conecte no Wi-Fi primeiro", Toast.LENGTH_SHORT).show()
             return
         }
         Toast.makeText(this, "Abrindo $appName...", Toast.LENGTH_SHORT).show()
-        adbExecutor.execute {
+        val pkgRegex = Regex("""^[a-zA-Z0-9._]+$""")
+
+        runAdbTask {
             try {
                 var targetPkg: String? = null
-                for (pkg in candidatePackages) {
-                    val check = client.shell("pm path $pkg").allOutput
-                    if (check.contains("package:")) {
-                        targetPkg = pkg
-                        break
+
+                // 1. Verifica cache salvo
+                val cached = getCachedPackage(appKey)
+                if (!cached.isNullOrBlank() && pkgRegex.matches(cached)) {
+                    if (client.shell("pm path $cached").allOutput.contains("package:")) {
+                        targetPkg = cached
+                    } else {
+                        saveCachedPackage(appKey, null)
                     }
                 }
+
+                // 2. Testa lista de pacotes mais comuns
+                if (targetPkg == null) {
+                    for (pkg in candidatePackages) {
+                        if (client.shell("pm path $pkg").allOutput.contains("package:")) {
+                            targetPkg = pkg
+                            break
+                        }
+                    }
+                }
+
+                // 3. Fallback: busca dinâmica filtrando pacotes auxiliares comuns
                 if (targetPkg == null) {
                     val search = client.shell("pm list packages | grep -i $searchKeyword").allOutput
                     targetPkg = search.lines()
-                        .firstOrNull { it.startsWith("package:") }
-                        ?.removePrefix("package:")
-                        ?.trim()
+                        .mapNotNull { line ->
+                            if (line.startsWith("package:")) line.removePrefix("package:").trim() else null
+                        }
+                        .filter { pkg ->
+                            pkgRegex.matches(pkg) &&
+                                !pkg.contains("stub", ignoreCase = true) &&
+                                !pkg.contains("overlay", ignoreCase = true) &&
+                                !pkg.contains("service", ignoreCase = true)
+                        }
+                        .minByOrNull { it.length }
                 }
-                if (!targetPkg.isNullOrBlank()) {
-                    client.shell("monkey -p $targetPkg -c android.intent.category.LAUNCHER 1")
-                    blinkLed("#4CAF50")
-                } else {
+
+                if (targetPkg.isNullOrBlank()) {
                     runOnUiThread {
                         Toast.makeText(this, "$appName não encontrado no HY320", Toast.LENGTH_SHORT).show()
                     }
+                    return@runAdbTask
                 }
+
+                saveCachedPackage(appKey, targetPkg)
+
+                val leanback = client.shell("monkey -p $targetPkg -c android.intent.category.LEANBACK_LAUNCHER 1")
+                val leanbackOk = leanback.exitCode == 0 && !leanback.allOutput.contains("No activities found")
+                if (!leanbackOk) {
+                    val standard = client.shell("monkey -p $targetPkg -c android.intent.category.LAUNCHER 1")
+                    if (standard.exitCode != 0 || standard.allOutput.contains("No activities found")) {
+                        runOnUiThread {
+                            Toast.makeText(this, "Não foi possível abrir $appName ($targetPkg)", Toast.LENGTH_SHORT).show()
+                        }
+                        return@runAdbTask
+                    }
+                }
+                blinkLed("#4CAF50")
             } catch (_: Exception) {
-                isConnected = false
-                updateStatus("Conexão perdida — toque em RECONECTAR", "#E53935")
+                handleConnectionLost()
             }
         }
     }
 
-    // Opção 2: Menu de energia avançado (segurar POWER WI-FI)
+    // Menu de energia avançado com confirmação e leitura do resultado
     private fun showPowerMenuDialog() {
         if (!isConnected) {
             Toast.makeText(this, "Conecte no Wi-Fi primeiro", Toast.LENGTH_SHORT).show()
@@ -274,13 +432,59 @@ class MainActivity : AppCompatActivity() {
             .setItems(options) { _, which ->
                 when (which) {
                     0 -> sendKeyEvent(26)
-                    1 -> {
-                        Toast.makeText(this, "Reiniciando projetor...", Toast.LENGTH_SHORT).show()
-                        sendShell("reboot")
+                    1 -> confirmAndRunPower(
+                        "Reiniciar HY320",
+                        "Tem certeza de que deseja reiniciar o projetor agora?",
+                        "reboot",
+                        "Reiniciando projetor..."
+                    )
+                    2 -> confirmAndRunPower(
+                        "Desligar HY320",
+                        "Tem certeza de que deseja desligar o projetor? Para ligar novamente, use o botão POWER IR.",
+                        "reboot -p",
+                        "Desligando projetor..."
+                    )
+                }
+            }
+            .setNegativeButton("Cancelar", null)
+            .show()
+    }
+
+    private fun confirmAndRunPower(title: String, message: String, command: String, sentToast: String) {
+        AlertDialog.Builder(this)
+            .setTitle(title)
+            .setMessage(message)
+            .setPositiveButton("Confirmar") { _, _ ->
+                runAdbTask {
+                    val client = dadb ?: run {
+                        runOnUiThread {
+                            Toast.makeText(this, "Desconectado — reconecte primeiro", Toast.LENGTH_SHORT).show()
+                        }
+                        return@runAdbTask
                     }
-                    2 -> {
-                        Toast.makeText(this, "Desligando projetor...", Toast.LENGTH_SHORT).show()
-                        sendShell("reboot -p")
+                    try {
+                        val res = client.shell(command)
+                        val out = res.allOutput.trim()
+                        val denied = out.contains("denied", ignoreCase = true) ||
+                            out.contains("not allowed", ignoreCase = true) ||
+                            out.contains("permission", ignoreCase = true) ||
+                            out.contains("failed", ignoreCase = true)
+                        if (res.exitCode != 0 || denied) {
+                            runOnUiThread {
+                                val detail = if (out.isNotEmpty()) ": $out" else " (código ${res.exitCode})"
+                                Toast.makeText(this, "Comando bloqueado pelo HY320$detail", Toast.LENGTH_LONG).show()
+                            }
+                        } else {
+                            runOnUiThread {
+                                Toast.makeText(this, sentToast, Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    } catch (_: Exception) {
+                        // A queda imediata do socket após reboot/reboot -p indica que o sistema já está desligando
+                        runOnUiThread {
+                            Toast.makeText(this, sentToast, Toast.LENGTH_SHORT).show()
+                        }
+                        handleConnectionLost()
                     }
                 }
             }
@@ -288,39 +492,25 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    // Opção 4: Tratamento seguro de texto + acentos + símbolos
-    private fun normalizeText(raw: String): String {
+    // Remove acentos e caracteres fora do ASCII imprimível (evita travar input text com emojis)
+    private fun sanitizeForAdbInput(raw: String): String {
         val noCedilla = raw.replace("ç", "c").replace("Ç", "C")
         val normalized = Normalizer.normalize(noCedilla, Normalizer.Form.NFD)
-        return normalized.replace(Regex("\\p{InCombiningDiacriticalMarks}+"), "")
+            .replace(Regex("\\p{InCombiningDiacriticalMarks}+"), "")
+        return normalized.filter { it.code in 32..126 }
     }
 
+    // Escape seguro em aspas simples POSIX
     private fun sendText(text: String) {
-        if (text.isEmpty()) return
-        val client = dadb ?: return
-        val safe = normalizeText(text)
-            .replace("\\", "\\\\")
-            .replace("\"", "\\\"")
-            .replace("'", "\\'")
-            .replace("$", "\\$")
-            .replace("`", "\\`")
-            .replace(";", "\\;")
-            .replace("&", "\\&")
-            .replace("|", "\\|")
+        val filtered = sanitizeForAdbInput(text)
+        if (filtered.isEmpty()) return
+        val escaped = filtered
+            .replace("'", "'\\''")
             .replace(" ", "%s")
-
-        adbExecutor.execute {
-            try {
-                client.shell("input text \"$safe\"")
-                blinkLed()
-            } catch (_: Exception) {
-                isConnected = false
-                updateStatus("Conexão perdida — toque em RECONECTAR", "#E53935")
-            }
-        }
+        sendShell("input text '$escaped'")
     }
 
-    // Opção 3: Modo Mouse / Touchpad (clique e arrasto na tela do projetor)
+    // Modo Touchpad com resolução real (wm size) e botões rápidos de rolagem
     @SuppressLint("ClickableViewAccessibility")
     private fun showTouchpadDialog() {
         if (!isConnected) {
@@ -342,7 +532,7 @@ class MainActivity : AppCompatActivity() {
             gravity = Gravity.CENTER
         }
         val subtitle = TextView(this).apply {
-            text = "Toque para clicar na posição ou arraste para rolar"
+            text = "Resolução ${screenWidth}x${screenHeight} — toque para clicar ou arraste para rolar"
             setTextColor(Color.parseColor("#9A9AB0"))
             textSize = 11f
             gravity = Gravity.CENTER
@@ -358,8 +548,8 @@ class MainActivity : AppCompatActivity() {
             background = createRoundedDrawable("#111116", 18f, "#3A3A48", 2)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(260f).toInt()
-            ).apply { setMargins(0, 0, 0, dp(12f).toInt()) }
+                dp(190f).toInt()
+            ).apply { setMargins(0, 0, 0, dp(10f).toInt()) }
 
             setOnTouchListener { v, event ->
                 when (event.action) {
@@ -373,11 +563,13 @@ class MainActivity : AppCompatActivity() {
                         val dy = event.y - startY
                         val w = v.width.coerceAtLeast(1).toFloat()
                         val h = v.height.coerceAtLeast(1).toFloat()
-                        // Mapeia para resolução Full HD (1920x1080) do HY320
-                        val x1 = ((startX / w) * 1920f).toInt().coerceIn(0, 1920)
-                        val y1 = ((startY / h) * 1080f).toInt().coerceIn(0, 1080)
-                        val x2 = ((event.x / w) * 1920f).toInt().coerceIn(0, 1920)
-                        val y2 = ((event.y / h) * 1080f).toInt().coerceIn(0, 1080)
+                        val targetW = screenWidth.coerceAtLeast(1)
+                        val targetH = screenHeight.coerceAtLeast(1)
+
+                        val x1 = ((startX / w) * targetW).toInt().coerceIn(0, targetW)
+                        val y1 = ((startY / h) * targetH).toInt().coerceIn(0, targetH)
+                        val x2 = ((event.x / w) * targetW).toInt().coerceIn(0, targetW)
+                        val y2 = ((event.y / h) * targetH).toInt().coerceIn(0, targetH)
 
                         if (abs(dx) < 18 && abs(dy) < 18) {
                             v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
@@ -391,7 +583,28 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+        // Ajusta a altura do touchpad à proporção real da tela do HY320
+        pad.post {
+            val aspect = screenHeight.toFloat() / screenWidth.coerceAtLeast(1).toFloat()
+            val desiredHeight = (pad.width * aspect).toInt().coerceIn(dp(140f).toInt(), dp(260f).toInt())
+            if (desiredHeight > 0 && pad.layoutParams.height != desiredHeight) {
+                pad.layoutParams.height = desiredHeight
+                pad.requestLayout()
+            }
+        }
         card.addView(pad)
+
+        val cx = screenWidth / 2
+        val yTop = (screenHeight * 0.25f).toInt()
+        val yBottom = (screenHeight * 0.75f).toInt()
+        card.addView(createRow(
+            createBtn("▲ SUBIR", "#2C2C34", "#454552", 128, 40, 16f, 11f) {
+                sendShell("input swipe $cx $yTop $cx $yBottom 240")
+            },
+            createBtn("▼ DESCER", "#2C2C34", "#454552", 128, 40, 16f, 11f) {
+                sendShell("input swipe $cx $yBottom $cx $yTop 240")
+            }
+        ))
 
         card.addView(createRow(
             createBtn("↩ VOLTAR", "#26262E", "#3E3E4A", 92, 42, 16f, 11f) { sendKeyEvent(4) },
@@ -404,13 +617,84 @@ class MainActivity : AppCompatActivity() {
         dialog.show()
     }
 
-    // Opção 5: Busca automática do IP do HY320 na rede via NsdManager (_adb._tcp.)
-    private fun stopNsdDiscovery() {
+    // Busca automática via NsdManager com MulticastLock (MIUI) e fila sequencial
+    private fun acquireMulticastLock() {
         try {
-            discoveryListener?.let { nsdManager?.stopServiceDiscovery(it) }
+            if (multicastLock == null) {
+                val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                multicastLock = wifi?.createMulticastLock("hy320_adb_nsd")?.apply {
+                    setReferenceCounted(false)
+                }
+            }
+            if (multicastLock?.isHeld == false) {
+                multicastLock?.acquire()
+            }
         } catch (_: Exception) {
         }
+    }
+
+    private fun releaseMulticastLock() {
+        try {
+            if (multicastLock?.isHeld == true) {
+                multicastLock?.release()
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun stopNsdDiscovery() {
+        mainHandler.removeCallbacks(nsdTimeoutRunnable)
+        val listener = discoveryListener
         discoveryListener = null
+        isResolvingService = false
+        synchronized(nsdQueue) { nsdQueue.clear() }
+        if (listener != null) {
+            try {
+                nsdManager?.stopServiceDiscovery(listener)
+            } catch (_: Exception) {
+            }
+        }
+        releaseMulticastLock()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun resolveNextService(
+        manager: NsdManager,
+        ipInput: EditText,
+        portInput: EditText,
+        statusLabel: TextView
+    ) {
+        if (discoveryListener == null) return
+        val next = synchronized(nsdQueue) {
+            if (nsdQueue.isEmpty()) {
+                isResolvingService = false
+                null
+            } else {
+                isResolvingService = true
+                nsdQueue.removeFirst()
+            }
+        } ?: return
+
+        manager.resolveService(next, object : NsdManager.ResolveListener {
+            override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
+                resolveNextService(manager, ipInput, portInput, statusLabel)
+            }
+
+            override fun onServiceResolved(serviceInfo: NsdServiceInfo) {
+                val host = serviceInfo.host?.hostAddress
+                val port = if (serviceInfo.port > 0) serviceInfo.port else 5555
+                if (host != null && host.contains(".")) {
+                    runOnUiThread {
+                        ipInput.setText(host)
+                        portInput.setText(port.toString())
+                        statusLabel.text = "Encontrado: $host:$port"
+                    }
+                    stopNsdDiscovery()
+                } else {
+                    resolveNextService(manager, ipInput, portInput, statusLabel)
+                }
+            }
+        })
     }
 
     private fun startNsdSearch(ipInput: EditText, portInput: EditText, statusLabel: TextView) {
@@ -419,46 +703,41 @@ class MainActivity : AppCompatActivity() {
             return
         }
         stopNsdDiscovery()
+        activeSearchStatusLabel = statusLabel
         statusLabel.text = "Procurando HY320 no Wi-Fi..."
+        acquireMulticastLock()
 
-        discoveryListener = object : NsdManager.DiscoveryListener {
+        val listener = object : NsdManager.DiscoveryListener {
             override fun onDiscoveryStarted(regType: String) {}
             override fun onServiceFound(service: NsdServiceInfo) {
-                manager.resolveService(service, object : NsdManager.ResolveListener {
-                    override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {}
-                    override fun onServiceResolved(serviceInfo: NsdServiceInfo) {
-                        val host = serviceInfo.host?.hostAddress ?: return
-                        val port = if (serviceInfo.port > 0) serviceInfo.port else 5555
-                        runOnUiThread {
-                            ipInput.setText(host)
-                            portInput.setText(port.toString())
-                            statusLabel.text = "Encontrado: $host:$port"
-                        }
-                        stopNsdDiscovery()
+                if (service.serviceType?.contains("_adb._tcp") != true) return
+                var shouldStart = false
+                synchronized(nsdQueue) {
+                    nsdQueue.addLast(service)
+                    if (!isResolvingService) {
+                        isResolvingService = true
+                        shouldStart = true
                     }
-                })
+                }
+                if (shouldStart) {
+                    resolveNextService(manager, ipInput, portInput, statusLabel)
+                }
             }
             override fun onServiceLost(service: NsdServiceInfo) {}
             override fun onDiscoveryStopped(serviceType: String) {}
             override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
+                stopNsdDiscovery()
                 runOnUiThread { statusLabel.text = "Falha na busca (erro $errorCode)" }
             }
             override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {}
         }
 
+        discoveryListener = listener
         try {
-            manager.discoverServices("_adb._tcp.", NsdManager.PROTOCOL_DNS_SD, discoveryListener)
-            mainHandler.postDelayed({
-                if (discoveryListener != null) {
-                    stopNsdDiscovery()
-                    runOnUiThread {
-                        if (statusLabel.text.toString().startsWith("Procurando")) {
-                            statusLabel.text = "Nenhum ADB encontrado automaticamente"
-                        }
-                    }
-                }
-            }, 8000)
+            manager.discoverServices("_adb._tcp.", NsdManager.PROTOCOL_DNS_SD, listener)
+            mainHandler.postDelayed(nsdTimeoutRunnable, 8000)
         } catch (e: Exception) {
+            stopNsdDiscovery()
             statusLabel.text = "Erro ao buscar: ${e.message}"
         }
     }
@@ -508,6 +787,7 @@ class MainActivity : AppCompatActivity() {
         val portInput = EditText(this).apply {
             setText(getSavedPort().toString())
             hint = "Porta (5555)"
+            inputType = InputType.TYPE_CLASS_NUMBER
             setHintTextColor(Color.parseColor("#7A7A8C"))
             setTextColor(Color.WHITE)
             textSize = 15f
@@ -535,7 +815,7 @@ class MainActivity : AppCompatActivity() {
             createBtn("SALVAR", "#1976D2", "#0D47A1", 120, 42, 16f, 11f) {
                 stopNsdDiscovery()
                 val newIp = ipInput.text.toString().trim()
-                val newPort = portInput.text.toString().trim().toIntOrNull() ?: defaultPort
+                val newPort = portInput.text.toString().trim().toIntOrNull()?.takeIf { it in 1..65535 } ?: defaultPort
                 if (newIp.isEmpty()) {
                     Toast.makeText(this, "Informe o IP do projetor", Toast.LENGTH_SHORT).show()
                     return@createBtn
@@ -546,7 +826,10 @@ class MainActivity : AppCompatActivity() {
             }
         ))
 
-        dialog.setOnDismissListener { stopNsdDiscovery() }
+        dialog.setOnDismissListener {
+            activeSearchStatusLabel = null
+            stopNsdDiscovery()
+        }
         dialog.setView(card)
         dialog.window?.setBackgroundDrawableResource(android.R.color.transparent)
         dialog.show()
@@ -574,17 +857,23 @@ class MainActivity : AppCompatActivity() {
 
     private fun updateStatus(message: String, ledColorHex: String) {
         currentLedColor = ledColorHex
+        if (!::statusText.isInitialized || !::statusLed.isInitialized) return
         runOnUiThread {
+            if (isDestroyed) return@runOnUiThread
             statusText.text = message
             (statusLed.background as? GradientDrawable)?.setColor(Color.parseColor(ledColorHex))
         }
     }
 
     private fun blinkLed(flashColorHex: String = "#80E27E") {
+        if (!::statusLed.isInitialized) return
         runOnUiThread {
+            if (isDestroyed) return@runOnUiThread
             (statusLed.background as? GradientDrawable)?.setColor(Color.parseColor(flashColorHex))
             mainHandler.postDelayed({
-                (statusLed.background as? GradientDrawable)?.setColor(Color.parseColor(currentLedColor))
+                if (!isDestroyed) {
+                    (statusLed.background as? GradientDrawable)?.setColor(Color.parseColor(currentLedColor))
+                }
             }, 80)
         }
     }
@@ -666,10 +955,11 @@ class MainActivity : AppCompatActivity() {
             powerWifiBtn
         ))
 
-        // Opção 1: Atalhos rápidos de apps (YouTube, Netflix, UniTV)
+        // Atalhos rápidos de apps (YouTube, Netflix, UniTV)
         remoteBody.addView(createRow(
             createBtn("YOUTUBE", "#B71C1C", "#7F0000", 86, 40, 18f, 10f) {
                 launchApp(
+                    "youtube",
                     "YouTube",
                     listOf("com.google.android.youtube.tv", "com.google.android.youtube", "com.liskovsoft.smarttubetv.beta"),
                     "youtube"
@@ -677,6 +967,7 @@ class MainActivity : AppCompatActivity() {
             },
             createBtn("NETFLIX", "#212128", "#3D0E12", 86, 40, 18f, 10f) {
                 launchApp(
+                    "netflix",
                     "Netflix",
                     listOf("com.netflix.ninja", "com.netflix.mediaclient"),
                     "netflix"
@@ -684,6 +975,7 @@ class MainActivity : AppCompatActivity() {
             },
             createBtn("UNITV", "#1565C0", "#0D47A1", 86, 40, 18f, 10f) {
                 launchApp(
+                    "unitv",
                     "UniTV",
                     listOf("com.unitv.tv", "com.global.unitv", "com.valor.mfc.droid.tvapp.generic", "com.uni.tv"),
                     "unitv"
@@ -746,15 +1038,26 @@ class MainActivity : AppCompatActivity() {
             createBtn("⌫ APAGAR", "#3A2326", "#5C3136", 84, 48, 22f, 11f, repeatable = true) { sendKeyEvent(67) }
         ))
 
-        // Rodapé limpo: SAIR
+        // Rodapé limpo: SAIR fechando socket antes de finalizar
         remoteBody.addView(createRow(
             createBtn("SAIR", "#4A1C1C", "#7A2828", 220, 44, 22f, 12f) {
                 stopNsdDiscovery()
-                adbExecutor.execute {
-                    try { dadb?.close() } catch (_: Exception) {}
-                }
-                finishAffinity()
-                exitProcess(0)
+                repeatHandler.removeCallbacksAndMessages(null)
+                mainHandler.removeCallbacksAndMessages(null)
+                val clientToClose = dadb
+                dadb = null
+                isConnected = false
+                Thread {
+                    try {
+                        clientToClose?.close()
+                    } catch (_: Exception) {
+                    }
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed) {
+                            finishAndRemoveTask()
+                        }
+                    }
+                }.start()
             }
         ))
 
@@ -803,7 +1106,7 @@ class MainActivity : AppCompatActivity() {
                     override fun run() {
                         performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
                         action()
-                        mainHandler.postDelayed(this, 220)
+                        repeatHandler.postDelayed(this, 220)
                     }
                 }
                 setOnTouchListener { v, event ->
@@ -812,12 +1115,12 @@ class MainActivity : AppCompatActivity() {
                             v.isPressed = true
                             v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
                             action()
-                            mainHandler.postDelayed(repeatRunnable, 450)
+                            repeatHandler.postDelayed(repeatRunnable, 450)
                             true
                         }
                         MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                             v.isPressed = false
-                            mainHandler.removeCallbacks(repeatRunnable)
+                            repeatHandler.removeCallbacks(repeatRunnable)
                             true
                         }
                         else -> false
@@ -832,7 +1135,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // Opção 4: Teclado Wi-Fi com botão COLAR
+    // Teclado Wi-Fi sincronizado com corretor, filtro ASCII, Enter do teclado e botão COLAR
     private fun showKeyboardDialog() {
         if (!isConnected) {
             Toast.makeText(this, "Conecte no Wi-Fi primeiro", Toast.LENGTH_SHORT).show()
@@ -862,6 +1165,7 @@ class MainActivity : AppCompatActivity() {
             setTextColor(Color.WHITE)
             textSize = 15f
             setSingleLine(true)
+            imeOptions = EditorInfo.IME_ACTION_SEND
             background = createRoundedDrawable("#111116", 14f, "#2E2E38", 2)
             setPadding(dp(14f).toInt(), dp(12f).toInt(), dp(14f).toInt(), dp(12f).toInt())
             layoutParams = LinearLayout.LayoutParams(
@@ -871,7 +1175,52 @@ class MainActivity : AppCompatActivity() {
                 setMargins(0, 0, 0, dp(14f).toInt())
             }
         }
+        input.setOnEditorActionListener { _, actionId, event ->
+            if (actionId == EditorInfo.IME_ACTION_SEND ||
+                actionId == EditorInfo.IME_ACTION_SEARCH ||
+                actionId == EditorInfo.IME_ACTION_DONE ||
+                (event != null && event.keyCode == KeyEvent.KEYCODE_ENTER && event.action == KeyEvent.ACTION_DOWN)
+            ) {
+                sendKeyEvent(66)
+                true
+            } else {
+                false
+            }
+        }
         card.addView(input)
+
+        var lastSent = ""
+        var ignoreTextChange = false
+
+        input.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                if (ignoreTextChange) return
+                val currentSanitized = sanitizeForAdbInput(s?.toString().orEmpty())
+                if (currentSanitized == lastSent) return
+
+                val minLen = minOf(lastSent.length, currentSanitized.length)
+                var prefixLen = 0
+                while (prefixLen < minLen && lastSent[prefixLen] == currentSanitized[prefixLen]) {
+                    prefixLen++
+                }
+
+                val charsToDelete = (lastSent.length - prefixLen).coerceAtMost(200)
+                val textToAdd = currentSanitized.substring(prefixLen)
+
+                if (charsToDelete > 0 && textToAdd.isNotEmpty()) {
+                    val escaped = textToAdd.replace("'", "'\\''").replace(" ", "%s")
+                    sendShell("i=0; while [ \$i -lt $charsToDelete ]; do input keyevent 67; i=\$((i+1)); done; input text '$escaped'")
+                } else if (charsToDelete > 0) {
+                    sendBackspaces(charsToDelete)
+                } else if (textToAdd.isNotEmpty()) {
+                    sendText(textToAdd)
+                }
+
+                lastSent = currentSanitized
+            }
+            override fun afterTextChanged(s: Editable?) {}
+        })
 
         card.addView(createRow(
             createBtn("ESPAÇO", "#2C2C34", "#454552", 86, 44, 16f, 11f) { sendKeyEvent(62) },
@@ -891,44 +1240,19 @@ class MainActivity : AppCompatActivity() {
                 }
             },
             createBtn("LIMPAR", "#26262E", "#3E3E4A", 86, 42, 16f, 11f) {
-                val len = input.text.length
+                val len = lastSent.length
+                ignoreTextChange = true
                 input.setText("")
+                lastSent = ""
+                ignoreTextChange = false
                 if (len > 0) {
-                    val client = dadb ?: return@createBtn
-                    adbExecutor.execute {
-                        repeat(len) {
-                            try { client.shell("input keyevent 67") } catch (_: Exception) {}
-                        }
-                    }
+                    sendBackspaces(len)
                 }
             },
             createBtn("FECHAR", "#4A1C1C", "#7A2828", 88, 42, 16f, 11f) {
                 dialog.dismiss()
             }
         ))
-
-        var lastText = ""
-        input.addTextChangedListener(object : TextWatcher {
-            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
-            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
-                val current = s?.toString() ?: ""
-                if (current.length > lastText.length && current.startsWith(lastText)) {
-                    sendText(current.substring(lastText.length))
-                } else if (current.length < lastText.length && lastText.startsWith(current)) {
-                    val diff = lastText.length - current.length
-                    val client = dadb
-                    if (client != null) {
-                        adbExecutor.execute {
-                            repeat(diff) {
-                                try { client.shell("input keyevent 67") } catch (_: Exception) {}
-                            }
-                        }
-                    }
-                }
-                lastText = current
-            }
-            override fun afterTextChanged(s: Editable?) {}
-        })
 
         dialog.setView(card)
         dialog.window?.setBackgroundDrawableResource(android.R.color.transparent)
@@ -940,8 +1264,12 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         stopNsdDiscovery()
+        repeatHandler.removeCallbacksAndMessages(null)
         mainHandler.removeCallbacksAndMessages(null)
-        try { dadb?.close() } catch (_: Exception) {}
+        val clientToClose = dadb
+        dadb = null
+        isConnected = false
+        closeClientAsync(clientToClose)
         adbExecutor.shutdownNow()
         super.onDestroy()
     }
