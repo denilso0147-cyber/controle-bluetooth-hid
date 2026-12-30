@@ -11,8 +11,8 @@ android {
         applicationId = "com.denilson.controlehid"
         minSdk = 28
         targetSdk = 34
-        versionCode = 3
-        versionName = "3.0"
+        versionCode = 4
+        versionName = "3.1"
     }
 
     buildTypes {
@@ -50,5 +50,8 @@ dependencies {
     implementation("androidx.core:core-ktx:1.12.0")
     implementation("androidx.appcompat:appcompat:1.6.1")
     implementation("com.google.android.material:material:1.11.0")
-    implementation("dev.mobile:dadb:1.2.6")
+    implementation("dev.mobile:dadb:1.2.6") {
+        exclude(group = "org.junit.jupiter")
+        exclude(group = "org.junit.platform")
+    }
 }
